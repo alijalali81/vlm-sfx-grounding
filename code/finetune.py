@@ -1,6 +1,8 @@
 """LoRA fine-tuning prototype for Grounding DINO on manga onomatopoeia."""
 
 import argparse
+import json
+import random
 from pathlib import Path
 
 import torch
@@ -9,6 +11,8 @@ from torch.optim import AdamW
 from torch.utils.data import DataLoader
 
 from annotations import parse_annotation
+from data_split import split_pages
+from evaluate import evaluate_model
 from gdino_loss import GroundingDINOLoss, build_targets
 from gdino_utils import resolve_device
 from gdino_wrapper import GroundingDINOWrapper
@@ -20,6 +24,25 @@ from text_encoder import (
     load_multilingual_gdino,
 )
 from transforms import DetectionTransforms
+
+
+def _ensure_input_embeddings_api(model):
+    """Expose the text backbone embeddings for PEFT's weight-tying check.
+
+    Transformers 5 does not auto-implement ``get_input_embeddings`` for
+    Grounding DINO, but PEFT queries it during adapter injection.
+    """
+    try:
+        model.get_input_embeddings()
+        return model
+    except (AttributeError, NotImplementedError) as exc:
+        text_backbone = getattr(getattr(model, "model", None), "text_backbone", None)
+        if text_backbone is None or not hasattr(
+            text_backbone, "get_input_embeddings"
+        ):
+            raise exc
+        model.get_input_embeddings = lambda: text_backbone.get_input_embeddings()
+        return model
 
 
 def create_lora_model(
@@ -38,6 +61,7 @@ def create_lora_model(
         target_modules=target_modules,
         task_type=None,
     )
+    _ensure_input_embeddings_api(gdino.model)
     lora_model = get_peft_model(gdino.model, lora_config)
     if hasattr(lora_model, "print_trainable_parameters"):
         lora_model.print_trainable_parameters()
@@ -52,6 +76,8 @@ def train_lora(
     model_id: str = DEFAULT_MODEL_ID,
     text_encoder_id: str = DEFAULT_TEXT_ENCODER,
     output_dir: str | Path = "gdino_lora_adapter",
+    val_loader: DataLoader | None = None,
+    score_threshold: float = 0.3,
 ):
     device = resolve_device(device)
 
@@ -68,6 +94,14 @@ def train_lora(
 
     trainable_params = [p for p in gdino.model.parameters() if p.requires_grad]
     optimizer = AdamW(trainable_params, lr=lr)
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    best_score = None
+    best_metrics = None
+    best_epoch = 0
+    history = []
 
     for epoch in range(num_epochs):
         gdino.model.train()
@@ -88,31 +122,116 @@ def train_lora(
             count += 1
 
         avg_loss = total_loss / max(count, 1)
-        print(f"[LoRA] Epoch {epoch + 1}/{num_epochs} - loss: {avg_loss:.4f}")
+        epoch_record = {"epoch": epoch + 1, "train_loss": avg_loss}
+        message = f"[LoRA] Epoch {epoch + 1}/{num_epochs} - train loss: {avg_loss:.4f}"
 
-    gdino.model.save_pretrained(output_dir)
+        if val_loader is not None:
+            metrics = evaluate_model(
+                gdino,
+                val_loader,
+                score_threshold=score_threshold,
+            )
+            map50 = metrics.get("map50") or 0.0
+            map50_95 = metrics["map50_95"]
+            message += (
+                f" - val mAP50: {map50:.4f}"
+                f" - val mAP50-95: {map50_95:.4f}"
+                f" - P/R/F1@{score_threshold:g}:"
+                f" {metrics['precision']:.3f}/{metrics['recall']:.3f}/{metrics['f1']:.3f}"
+            )
+            epoch_record["val"] = metrics
+
+            score_key = (map50_95, map50, metrics["f1"])
+            if best_score is None or score_key > best_score:
+                best_score = score_key
+                best_metrics = metrics
+                best_epoch = epoch + 1
+                gdino.model.save_pretrained(output_dir)
+        elif epoch == num_epochs - 1:
+            gdino.model.save_pretrained(output_dir)
+
+        history.append(epoch_record)
+        print(message)
+
+    if val_loader is not None and best_metrics is not None:
+        payload = {
+            "best_epoch": best_epoch,
+            "best_metrics": best_metrics,
+            "history": history,
+        }
+        (output_dir / "val_metrics.json").write_text(
+            json.dumps(payload, indent=2), encoding="utf-8"
+        )
+        map50 = best_metrics.get("map50") or 0.0
+        print(
+            f"Best epoch {best_epoch}: val mAP50={map50:.4f}, "
+            f"mAP50-95={best_metrics['map50_95']:.4f}"
+        )
+
     print(f"Saved LoRA adapter to {output_dir}/")
     return gdino.model
 
 
-def build_dataloader(data_root: Path, batch_size: int = 2, num_workers: int = 0):
+def build_dataloaders(
+    data_root: Path,
+    batch_size: int = 2,
+    num_workers: int = 0,
+    val_ratio: float = 0.2,
+    seed: int = 42,
+):
+    """Build page-disjoint train/validation dataloaders.
+
+    Training images use horizontal-flip augmentation and keep original
+    resolution so processor resizing is the only resize.  Validation images
+    are deterministic (no resize, no flip) with boxes in original-image
+    pixels, matching post-processing and metric targets.
+    """
     xml_path = data_root / "annotations" / "RisingGirl.xml"
     img_dir = data_root / "images" / "RisingGirl"
 
     pages = parse_annotation(xml_path)
-    dataset = MangaOnomatopoeiaDataset(
-        pages=pages,
+    eligible = MangaOnomatopoeiaDataset(pages, img_dir, prompt_mode="category")
+    if len(eligible) == 0:
+        raise ValueError(
+            f"No annotated pages found under {data_root}. "
+            "Place the licensed dataset there before training."
+        )
+
+    train_pages, val_pages = split_pages(
+        eligible.pages, val_ratio=val_ratio, seed=seed
+    )
+
+    train_dataset = MangaOnomatopoeiaDataset(
+        pages=train_pages,
         img_dir=img_dir,
-        transform=DetectionTransforms(resize=(800, 800), augment=True),
+        transform=DetectionTransforms(resize=None, augment=True),
         prompt_mode="category",
     )
-    return DataLoader(
-        dataset,
+    val_dataset = MangaOnomatopoeiaDataset(
+        pages=val_pages,
+        img_dir=img_dir,
+        transform=DetectionTransforms(resize=None, augment=False),
+        prompt_mode="category",
+    )
+
+    generator = torch.Generator()
+    generator.manual_seed(seed)
+    train_loader = DataLoader(
+        train_dataset,
         batch_size=batch_size,
         shuffle=True,
         num_workers=num_workers,
         collate_fn=detection_collate_fn,
+        generator=generator,
     )
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        collate_fn=detection_collate_fn,
+    )
+    return train_loader, val_loader
 
 
 def parse_args(argv=None):
@@ -136,28 +255,51 @@ def parse_args(argv=None):
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default=None)
+    parser.add_argument(
+        "--val-ratio",
+        type=float,
+        default=0.2,
+        help="Fraction of annotated pages held out for validation (page-disjoint).",
+    )
+    parser.add_argument(
+        "--score-threshold",
+        type=float,
+        default=0.3,
+        help="Score threshold for validation precision/recall/F1 reporting.",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv=None):
     args = parse_args(argv)
     torch.manual_seed(args.seed)
+    random.seed(args.seed)
 
-    loader = build_dataloader(args.data_root, batch_size=args.batch_size)
-    if len(loader.dataset) == 0:
-        raise SystemExit(
-            f"No annotated pages found under {args.data_root}. "
-            "Place the licensed dataset there before training."
+    try:
+        train_loader, val_loader = build_dataloaders(
+            args.data_root,
+            batch_size=args.batch_size,
+            val_ratio=args.val_ratio,
+            seed=args.seed,
         )
+    except ValueError as exc:
+        raise SystemExit(str(exc))
+
+    print(
+        f"Train pages: {len(train_loader.dataset)} | "
+        f"Validation pages: {len(val_loader.dataset)}"
+    )
 
     train_lora(
-        loader=loader,
+        loader=train_loader,
+        val_loader=val_loader,
         num_epochs=args.epochs,
         lr=args.lr,
         device=args.device,
         model_id=args.model_id,
         text_encoder_id=args.text_encoder,
         output_dir=args.output_dir,
+        score_threshold=args.score_threshold,
     )
 
 

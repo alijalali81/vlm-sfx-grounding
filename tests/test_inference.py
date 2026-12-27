@@ -1,3 +1,4 @@
+import pytest
 import torch
 from PIL import Image
 
@@ -38,6 +39,37 @@ def test_postprocess_uses_processor_with_original_size():
     )
 
     assert results["boxes"].tolist() == [[1, 2, 3, 4]]
+
+
+def test_postprocess_forwards_input_ids_and_text_threshold():
+    calls = {}
+
+    class DummyProcessor:
+        def post_process_grounded_object_detection(
+            self, outputs, input_ids, threshold, text_threshold, target_sizes
+        ):
+            calls.update(
+                input_ids=input_ids,
+                threshold=threshold,
+                text_threshold=text_threshold,
+                target_sizes=target_sizes,
+            )
+            return [{"scores": torch.tensor([]), "boxes": torch.empty((0, 4))}]
+
+    input_ids = torch.tensor([[101, 2000, 102]])
+    gdino_inference.postprocess(
+        {"logits": torch.zeros(1, 2, 3)},
+        DummyProcessor(),
+        orig_size=(100, 200),
+        box_threshold=0.0,
+        input_ids=input_ids,
+        text_threshold=0.25,
+    )
+
+    assert torch.equal(calls["input_ids"], input_ids)
+    assert calls["threshold"] == 0.0
+    assert calls["text_threshold"] == 0.25
+    assert calls["target_sizes"].tolist() == [[100, 200]]
 
 
 def test_wrapper_prepare_inputs_keeps_pil_images_and_moves_boxes():
