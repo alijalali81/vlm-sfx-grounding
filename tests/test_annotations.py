@@ -22,12 +22,14 @@ def test_parse_annotation_reads_pages_and_polygons(tmp_path):
 
     assert pages == [
         {
+            "book": "sample",
             "index": 0,
             "width": 200,
             "height": 120,
             "boxes": [],
         },
         {
+            "book": "sample",
             "index": 1,
             "width": 400,
             "height": 300,

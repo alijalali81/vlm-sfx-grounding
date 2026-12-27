@@ -1,11 +1,14 @@
 """Parser for the dataset's polygon-level XML annotations."""
 
+from pathlib import Path
 import xml.etree.ElementTree as ET
 
 
 def parse_annotation(xml_path):
+    xml_path = Path(xml_path)
     tree = ET.parse(xml_path)
     root = tree.getroot()
+    book = (root.attrib.get("title") or xml_path.stem).strip()
 
     pages = []
     for page in root.find("pages").findall("page"):
@@ -33,6 +36,7 @@ def parse_annotation(xml_path):
 
         pages.append(
             {
+                "book": book,
                 "index": page_index,
                 "width": width,
                 "height": height,

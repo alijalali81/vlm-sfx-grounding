@@ -10,8 +10,12 @@ from peft import LoraConfig, get_peft_model
 from torch.optim import AdamW
 from torch.utils.data import DataLoader
 
-from annotations import parse_annotation
-from data_split import split_pages
+from data_sources import load_pages_from_root
+from data_split import (
+    load_official_book_splits,
+    split_pages,
+    split_pages_by_books,
+)
 from evaluate import evaluate_model
 from gdino_loss import GroundingDINOLoss, build_targets
 from gdino_utils import resolve_device
@@ -172,44 +176,106 @@ def train_lora(
     return gdino.model
 
 
+def _split_eligible_pages(
+    pages,
+    strategy: str = "auto",
+    val_ratio: float = 0.2,
+    seed: int = 42,
+    split_dir: Path | None = None,
+):
+    """Split eligible pages using book-disjoint or page-level assignment.
+
+    ``pages`` strategy: deterministic page-level split (legacy single-book
+    behaviour). ``books`` strategy: use the official COO book-disjoint split
+    lists, excluding test books. ``auto`` (default): use the official split
+    whenever the local pages cover both official train and validation books;
+    otherwise fall back to the page-level split.
+    """
+    if strategy not in {"auto", "books", "pages"}:
+        raise ValueError(f"Unknown split strategy: {strategy}")
+    if strategy == "pages":
+        return split_pages(pages, val_ratio=val_ratio, seed=seed)
+
+    try:
+        book_splits = load_official_book_splits(split_dir)
+    except (FileNotFoundError, ValueError) as exc:
+        if strategy == "books":
+            raise
+        return split_pages(pages, val_ratio=val_ratio, seed=seed)
+
+    known_books = (
+        book_splits["train"] | book_splits["val"] | book_splits["test"]
+    )
+    page_books = {page.get("book") for page in pages}
+    if strategy == "auto" and (not page_books or not page_books <= known_books):
+        return split_pages(pages, val_ratio=val_ratio, seed=seed)
+
+    if strategy == "auto":
+        train_pages, val_pages = split_pages_by_books(
+            pages, book_splits, strict=False
+        )
+        if train_pages and val_pages:
+            return train_pages, val_pages
+        return split_pages(pages, val_ratio=val_ratio, seed=seed)
+
+    train_pages, val_pages = split_pages_by_books(
+        pages, book_splits, strict=True
+    )
+    if not train_pages or not val_pages:
+        raise ValueError(
+            "Official COO book split produced an empty train or validation "
+            f"set ({len(train_pages)} train pages, {len(val_pages)} val "
+            "pages). Check the available books or use --split-strategy pages."
+        )
+    return train_pages, val_pages
+
+
 def build_dataloaders(
     data_root: Path,
     batch_size: int = 2,
     num_workers: int = 0,
     val_ratio: float = 0.2,
     seed: int = 42,
+    split_strategy: str = "auto",
+    split_dir: Path | None = None,
 ):
-    """Build page-disjoint train/validation dataloaders.
+    """Build page- or book-disjoint train/validation dataloaders.
+
+    Supports both the single-book layout (``annotations/<book>.xml``) and the
+    multi-book COO/Manga109s layout (``annotations_COO/<book>.xml``). With
+    ``split_strategy="auto"`` the official book-disjoint COO split is used when
+    both train and validation books are available locally; otherwise a
+    deterministic page-level split is used.
 
     Training images use horizontal-flip augmentation and keep original
     resolution so processor resizing is the only resize.  Validation images
     are deterministic (no resize, no flip) with boxes in original-image
     pixels, matching post-processing and metric targets.
     """
-    xml_path = data_root / "annotations" / "RisingGirl.xml"
-    img_dir = data_root / "images" / "RisingGirl"
-
-    pages = parse_annotation(xml_path)
-    eligible = MangaOnomatopoeiaDataset(pages, img_dir, prompt_mode="category")
+    data_root = Path(data_root)
+    pages, _ = load_pages_from_root(data_root)
+    eligible = MangaOnomatopoeiaDataset(pages, prompt_mode="category")
     if len(eligible) == 0:
         raise ValueError(
             f"No annotated pages found under {data_root}. "
             "Place the licensed dataset there before training."
         )
 
-    train_pages, val_pages = split_pages(
-        eligible.pages, val_ratio=val_ratio, seed=seed
+    train_pages, val_pages = _split_eligible_pages(
+        eligible.pages,
+        strategy=split_strategy,
+        val_ratio=val_ratio,
+        seed=seed,
+        split_dir=split_dir,
     )
 
     train_dataset = MangaOnomatopoeiaDataset(
         pages=train_pages,
-        img_dir=img_dir,
         transform=DetectionTransforms(resize=None, augment=True),
         prompt_mode="category",
     )
     val_dataset = MangaOnomatopoeiaDataset(
         pages=val_pages,
-        img_dir=img_dir,
         transform=DetectionTransforms(resize=None, augment=False),
         prompt_mode="category",
     )
@@ -259,7 +325,26 @@ def parse_args(argv=None):
         "--val-ratio",
         type=float,
         default=0.2,
-        help="Fraction of annotated pages held out for validation (page-disjoint).",
+        help=(
+            "Fraction of annotated pages held out for validation when using "
+            "the page-level split."
+        ),
+    )
+    parser.add_argument(
+        "--split-strategy",
+        choices=("auto", "books", "pages"),
+        default="auto",
+        help=(
+            "auto: use official COO book-disjoint split when both train and "
+            "val books are available locally, else page split; books: require "
+            "official book split; pages: deterministic page-level split."
+        ),
+    )
+    parser.add_argument(
+        "--split-dir",
+        type=Path,
+        default=None,
+        help="Directory with books_{train,val,test}.txt (default: bundled COO lists).",
     )
     parser.add_argument(
         "--score-threshold",
@@ -281,13 +366,17 @@ def main(argv=None):
             batch_size=args.batch_size,
             val_ratio=args.val_ratio,
             seed=args.seed,
+            split_strategy=args.split_strategy,
+            split_dir=args.split_dir,
         )
-    except ValueError as exc:
+    except (FileNotFoundError, ValueError) as exc:
         raise SystemExit(str(exc))
 
+    train_books = {p.get("book") for p in train_loader.dataset.pages}
+    val_books = {p.get("book") for p in val_loader.dataset.pages}
     print(
-        f"Train pages: {len(train_loader.dataset)} | "
-        f"Validation pages: {len(val_loader.dataset)}"
+        f"Train pages: {len(train_loader.dataset)} ({len(train_books)} books) | "
+        f"Validation pages: {len(val_loader.dataset)} ({len(val_books)} books)"
     )
 
     train_lora(

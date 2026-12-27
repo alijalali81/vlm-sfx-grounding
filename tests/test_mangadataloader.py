@@ -150,6 +150,59 @@ def test_dataset_applies_transform(tmp_path):
     assert torch.isfinite(sample["boxes"]).all()
 
 
+def test_dataset_supports_multibook_image_paths(tmp_path):
+    pages = []
+    for book in ("ARMS", "RisingGirl"):
+        image_path = tmp_path / "images" / book / "000.jpg"
+        _save_image(image_path)
+        pages.append(
+            {
+                "book": book,
+                "index": 0,
+                "width": 100,
+                "height": 80,
+                "boxes": [_box(f"sfx-{book}", [(1, 2), (9, 2), (9, 8)])],
+                "image_path": str(image_path),
+            }
+        )
+
+    dataset = MangaOnomatopoeiaDataset(pages, prompt_mode="category")
+
+    assert [page["book"] for page in dataset.pages] == ["ARMS", "RisingGirl"]
+    sample = dataset[1]
+    assert sample["book"] == "RisingGirl"
+    assert sample["labels"] == ["sfx-RisingGirl"]
+    assert sample["image"].size == (100, 80)
+
+    batch = detection_collate_fn([dataset[0], dataset[1]])
+    assert batch["books"] == ["ARMS", "RisingGirl"]
+    assert batch["page_indices"] == [0, 0]
+
+
+def test_dataset_requires_img_dir_when_image_path_missing(tmp_path):
+    pages = [_page(0, [_box("x", [(0, 0), (1, 0), (1, 1)])])]
+    with pytest.raises(ValueError, match="img_dir is required"):
+        MangaOnomatopoeiaDataset(pages)
+
+    # Explicit image_path works without a shared img_dir.
+    image_path = tmp_path / "page.jpg"
+    _save_image(image_path)
+    pages[0]["image_path"] = str(image_path)
+    dataset = MangaOnomatopoeiaDataset(pages)
+    assert len(dataset) == 1
+
+
+def test_dataset_keeps_empty_box_shape_when_all_polygons_malformed(tmp_path):
+    img_dir = tmp_path / "images"
+    _save_image(img_dir / "000.jpg")
+    pages = [_page(0, [_box("bad", [(1, 1), (2, 2)])])]
+
+    dataset = MangaOnomatopoeiaDataset(pages, img_dir)
+    sample = dataset[0]
+
+    assert sample["boxes"].shape == (0, 4)
+
+
 def test_detection_collate_fn_preserves_lists():
     samples = [
         {

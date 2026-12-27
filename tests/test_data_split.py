@@ -1,6 +1,10 @@
 import pytest
 
-from data_split import split_pages
+from data_split import (
+    load_official_book_splits,
+    split_pages,
+    split_pages_by_books,
+)
 
 
 def _pages(indices):
@@ -60,3 +64,75 @@ def test_split_validates_inputs():
 
     with pytest.raises(ValueError, match="unique"):
         split_pages(_pages([0, 0]), val_ratio=0.5)
+
+
+def _book_pages():
+    return [
+        {"book": "A", "index": 0},
+        {"book": "A", "index": 1},
+        {"book": "B", "index": 0},
+        {"book": "C", "index": 0},
+        {"book": "C", "index": 1},
+        {"book": "D", "index": 0},
+    ]
+
+
+def test_split_pages_by_books_selects_train_and_val_and_excludes_test():
+    book_splits = {"train": {"A", "B"}, "val": {"C"}, "test": {"D"}}
+
+    train, val = split_pages_by_books(_book_pages(), book_splits)
+
+    assert [(p["book"], p["index"]) for p in train] == [
+        ("A", 0),
+        ("A", 1),
+        ("B", 0),
+    ]
+    assert [(p["book"], p["index"]) for p in val] == [("C", 0), ("C", 1)]
+
+
+def test_split_pages_by_books_rejects_unknown_books_when_strict():
+    book_splits = {"train": {"A"}, "val": {"C"}, "test": {"D"}}
+    pages = _book_pages() + [{"book": "Unknown", "index": 0}]
+
+    with pytest.raises(ValueError, match="Unknown"):
+        split_pages_by_books(pages, book_splits, strict=True)
+
+    # Non-strict mode simply ignores pages from unrecognised books.
+    train, val = split_pages_by_books(pages, book_splits, strict=False)
+    assert {p["book"] for p in train} | {p["book"] for p in val} == {"A", "C"}
+
+    with pytest.raises(ValueError, match="needs a 'book'"):
+        split_pages_by_books([{"index": 0}], book_splits)
+
+
+def test_load_official_book_splits_reads_and_validates_files(tmp_path):
+    for name in ("train", "val", "test"):
+        (tmp_path / f"books_{name}.txt").write_text(
+            f"{name}-book\n\n", encoding="utf-8"
+        )
+
+    splits = load_official_book_splits(tmp_path)
+
+    assert splits == {
+        "train": {"train-book"},
+        "val": {"val-book"},
+        "test": {"test-book"},
+    }
+
+    with pytest.raises(FileNotFoundError, match="Missing COO split file"):
+        load_official_book_splits(tmp_path / "missing")
+
+    (tmp_path / "books_val.txt").write_text("train-book\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="overlap"):
+        load_official_book_splits(tmp_path)
+
+
+def test_bundled_official_splits_are_disjoint_and_complete():
+    splits = load_official_book_splits()
+
+    assert len(splits["train"]) == 89
+    assert len(splits["val"]) == 10
+    assert len(splits["test"]) == 10
+    assert "RisingGirl" in splits["train"]
+    all_books = splits["train"] | splits["val"] | splits["test"]
+    assert len(all_books) == 109

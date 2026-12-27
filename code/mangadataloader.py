@@ -42,18 +42,26 @@ def build_text_prompt(mode="category"):
 # Dataset Class
 # -----------------------------
 class MangaOnomatopoeiaDataset(Dataset):
-    def __init__(self, pages, img_dir, transform=None, prompt_mode="category"):
+    def __init__(self, pages, img_dir=None, transform=None, prompt_mode="category"):
         """
-        pages: parsed XML structure
-        img_dir: path to images directory
+        pages: parsed XML structure; multi-book page records may carry an
+            explicit ``image_path`` instead of relying on ``img_dir``.
+        img_dir: path to a single book's image directory (``{index:03d}.jpg``).
+            Optional when every page has ``image_path``.
         transform: DetectionTransforms instance
         prompt_mode: label-free prompt template ("category", "generic",
             "japanese"). Ground-truth label strings are never placed in prompts.
         """
         if prompt_mode not in PROMPT_TEMPLATES:
             raise ValueError(f"Unknown prompt mode: {prompt_mode}")
+        if img_dir is None and any(
+            not p.get("image_path") for p in pages
+        ):
+            raise ValueError(
+                "img_dir is required when pages do not provide image_path."
+            )
 
-        self.img_dir = Path(img_dir)
+        self.img_dir = Path(img_dir) if img_dir is not None else None
         self.transform = transform
         self.prompt_mode = prompt_mode
 
@@ -65,7 +73,7 @@ class MangaOnomatopoeiaDataset(Dataset):
             if len(p["boxes"]) == 0:
                 continue  # skip empty pages
 
-            img_path = self.img_dir / f"{p['index']:03d}.jpg"
+            img_path = self._image_path(p)
             if not img_path.exists():
                 continue  # skip missing images
 
@@ -73,12 +81,22 @@ class MangaOnomatopoeiaDataset(Dataset):
 
         self.pages = filtered
 
+    def _image_path(self, page):
+        if page.get("image_path"):
+            return Path(page["image_path"]).expanduser()
+        if self.img_dir is None:
+            raise ValueError(
+                f"Page {page.get('book')!r}:{page['index']} has no image_path "
+                "and no img_dir was given."
+            )
+        return self.img_dir / f"{page['index']:03d}.jpg"
+
     def __len__(self):
         return len(self.pages)
 
     def __getitem__(self, idx):
         page = self.pages[idx]
-        img_path = self.img_dir / f"{page['index']:03d}.jpg"
+        img_path = self._image_path(page)
 
         img = Image.open(img_path).convert("RGB")
 
@@ -97,8 +115,9 @@ class MangaOnomatopoeiaDataset(Dataset):
             boxes.append(polygon_to_bbox(poly))
             labels.append(box["text"])
 
-        # Convert to tensor AFTER filtering
-        boxes = torch.tensor(boxes, dtype=torch.float32)
+        # Convert to tensor AFTER filtering.  Keep a stable shape even if a
+        # page only contains malformed polygons.
+        boxes = torch.tensor(boxes, dtype=torch.float32).reshape(-1, 4)
 
         # Apply transforms
         if self.transform:
@@ -112,6 +131,7 @@ class MangaOnomatopoeiaDataset(Dataset):
             "boxes": boxes,
             "labels": labels,
             "polygons": polygons,
+            "book": page.get("book"),
             "page_index": page["index"],
             "prompt": prompt
         }
@@ -125,6 +145,7 @@ def detection_collate_fn(batch):
     boxes = []
     labels = []
     polygons = []
+    books = []
     page_indices = []
     prompts = []
 
@@ -133,6 +154,7 @@ def detection_collate_fn(batch):
         boxes.append(sample["boxes"])
         labels.append(sample["labels"])
         polygons.append(sample["polygons"])
+        books.append(sample.get("book"))
         page_indices.append(sample["page_index"])
         prompts.append(sample["prompt"])
 
@@ -141,6 +163,7 @@ def detection_collate_fn(batch):
         "boxes": boxes,
         "labels": labels,
         "polygons": polygons,
+        "books": books,
         "page_indices": page_indices,
         "prompts": prompts
     }

@@ -13,10 +13,19 @@ inference helpers, and a LoRA fine-tuning prototype.
 
 ## What is included
 
-- `annotations.py` — parses polygon-level XML annotations into page records.
+- `annotations.py` — parses polygon-level XML annotations into page records
+  tagged with their book title.
+- `data_sources.py` — discovers single-book (`annotations/`) and multi-book
+  COO/Manga109s (`annotations_COO/`) layouts and loads all page records with
+  per-page image paths.
+- `data_split.py` — deterministic page-level split and selection by the
+  official book-disjoint COO train/validation/test lists.
+- `dataset_stats.py` — CLI that validates a dataset and reports book, page,
+  polygon, split, and missing-image statistics.
 - `mangadataloader.py` — PyTorch dataset, polygon-to-bbox conversion, and
   **label-free** prompt templates (`category`, `generic`, `japanese`).
-  Ground-truth label text is never placed in prompts.
+  Ground-truth label text is never placed in prompts. Pages can come from many
+  books through per-page `image_path` values.
 - `text_encoder.py` — swaps Grounding DINO's English-only BERT text encoder for
   a multilingual BERT encoder (`bert-base-multilingual-cased` by default),
   rebuilds the processor with the matching tokenizer, and updates phrase
@@ -24,7 +33,9 @@ inference helpers, and a LoRA fine-tuning prototype.
 - `transforms.py` — horizontal-flip augmentation and optional aspect-preserving
   resize that keeps boxes and polygons aligned. Training and validation use
   original-resolution images and let the Grounding DINO processor resize once.
-- `data_split.py` — deterministic, page-disjoint train/validation split.
+- `splits/coo/` — tracked official COO book-disjoint split lists
+  (`books_train.txt`, `books_val.txt`, `books_test.txt`); annotation/split
+  license and citation are in `splits/coo/README.md`.
 - `metrics.py` — single-class box detection metrics (mAP@0.5, mAP@0.75,
   mAP@0.5:0.95, precision/recall/F1 at a score threshold).
 - `evaluate.py` — validation loop that decodes predictions back to original
@@ -71,25 +82,60 @@ is meant to be fine-tuned (the LoRA prototype wraps its linear layers).
 
 ## Data and licensing
 
-The manga pages and annotations are third-party material distributed under a
-separate creative license. **They are not redistributed in this repository.**
-The `data/` directory is gitignored (apart from `data/README.md`), and notebook
+The manga pages and annotations are third-party material distributed under
+their own licenses. **They are not redistributed in this repository.** The
+`data/` directory is gitignored (apart from `data/README.md`), and notebook
 outputs were cleared so embedded page renderings are not committed either.
 
-To run the examples locally, place a licensed copy at:
+The pipeline supports both a single book and multi-book COO/Manga109s layouts.
+Place a licensed copy at:
 
 ```text
 data/
-├── annotations/
-│   └── RisingGirl.xml
+├── annotations_COO/          # or annotations/ for a single book
+│   ├── RisingGirl.xml
+│   ├── ARMS.xml
+│   └── ...
 └── images/
-    └── RisingGirl/
-        ├── 000.jpg
-        ├── 001.jpg
-        └── ...
+    ├── RisingGirl/
+    │   ├── 000.jpg
+    │   └── ...
+    ├── ARMS/
+    │   └── ...
+    └── ...
 ```
 
-See [`data/README.md`](data/README.md) for the annotation/image schema.
+- COO polygon annotations are CC BY 4.0 (Baek et al., ECCV 2022); the same XML
+  format is used across all volumes (109 books / 61,465 polygons in full COO).
+- Manga109/Manga109s images require obtaining them from
+  <http://www.manga109.org/en/download.html> and following their research
+  license. For example, a local `Manga109s_released_2023_12_07` copy contains
+  87 of the 109 COO books: 8,519 pages, 6,952 annotated pages, and 45,422
+  polygons, covering 74 train / 7 validation / 6 test books from the official
+  COO split.
+- See [`data/README.md`](data/README.md) for the annotation/image schema and
+  license details.
+
+Check a local dataset and print per-split statistics:
+
+```bash
+python code/dataset_stats.py --data-root /path/to/Manga109s_released_2023_12_07
+```
+
+Example output on that release:
+
+```text
+books: 87
+pages: 8519 (annotated: 6952, empty: 1567)
+polygons: 45422 (mean per annotated page: 6.534)
+train: 74 books, 7301 pages (6034 annotated), 40299 polygons
+val: 7 books, 668 pages (469 annotated), 2462 polygons
+test: 6 books, 550 pages (449 annotated), 2661 polygons
+unassigned: 0 pages, 0 polygons
+```
+
+Use `--json` for machine-readable output and `--strict` to fail on missing
+images or malformed polygons.
 
 ## Setup
 
@@ -111,25 +157,24 @@ pip install -r requirements-dev.txt
 ### Visualise an annotated page
 
 ```bash
-python code/imageplot.py --page-index 3 --output annotated.png
+python code/imageplot.py --book RisingGirl --page-index 3 --output annotated.png
 ```
 
 Omit `--output` to display the page interactively with matplotlib. The default
-data root is `./data`; override it with `--data-root`.
+data root is `./data`; override it with `--data-root`. Use `--book` to select
+any volume under `annotations_COO/` or `annotations/`.
 
 ### Inspect a dataset sample
 
 ```bash
 PYTHONPATH=code python - <<'PY'
-from annotations import parse_annotation
+from data_sources import load_pages_from_root
 from mangadataloader import MangaOnomatopoeiaDataset, detection_collate_fn
 
-pages = parse_annotation("data/annotations/RisingGirl.xml")
-dataset = MangaOnomatopoeiaDataset(
-    pages, "data/images/RisingGirl", prompt_mode="category"
-)
+pages, _ = load_pages_from_root("data")
+dataset = MangaOnomatopoeiaDataset(pages, prompt_mode="category")
 sample = dataset[0]
-print(sample["page_index"], sample["labels"], sample["prompt"])
+print(sample["book"], sample["page_index"], sample["labels"], sample["prompt"])
 print(sample["boxes"].shape)
 PY
 ```
@@ -137,7 +182,8 @@ PY
 ### LoRA fine-tuning (experimental)
 
 ```bash
-python code/finetune.py --data-root data --epochs 5 --batch-size 2 --val-ratio 0.2 --seed 42
+python code/finetune.py --data-root /path/to/Manga109s_released_2023_12_07 \
+  --split-strategy auto --epochs 5 --batch-size 2 --seed 42
 ```
 
 This downloads `IDEA-Research/grounding-dino-base` and
@@ -146,13 +192,22 @@ the multilingual BERT model, wraps its linear layers with LoRA adapters, and
 saves the adapter to `gdino_lora_adapter/`. Use `--text-encoder` to choose a
 different BERT-compatible encoder. Devices are auto-detected in the order
 CUDA → MPS → CPU, so the prototype also runs on Apple Silicon; a CUDA GPU is
-still recommended for real training runs.
+still recommended for real training runs. For the single-book legacy layout,
+`--data-root data` still works and selects the page-level split.
 
 ### Split, validation metrics, and coordinate alignment
 
-- **Split:** annotated pages are split deterministically (seeded, page-level)
-  into train and validation sets; a page is never in both. `--val-ratio`
-  defaults to `0.2` and `--seed` defaults to `42`.
+- **Split strategy (`--split-strategy`):**
+  - `auto` (default) uses the official COO book-disjoint split when the local
+    data contains both an official train book and an official validation book;
+    test books are excluded. If only one volume/side is present (for example
+    only `RisingGirl`), it falls back to a deterministic page-level split.
+  - `books` requires the official book-disjoint split and fails if validation
+    or training books are missing, or if unknown books are present.
+  - `pages` forces a deterministic page-level split across all loaded pages.
+- **Split integrity:** both strategies keep a page in at most one split. Book
+  splits prevent same-volume pages from leaking across train and validation.
+  For page-level splits, `--val-ratio` defaults to `0.2` and `--seed` to `42`.
 - **Metrics:** after each epoch the model is evaluated on the held-out pages.
   Reported metrics are single-class box mAP@0.5, mAP@0.75, mAP@0.5:0.95 over
   IoU thresholds 0.50:0.05:0.95, and precision/recall/F1 at
@@ -188,17 +243,20 @@ do not require downloading model weights. CI runs the same suite on CPU.
 
 ## Limitations
 
-- Only one annotated sample volume (`RisingGirl`) is referenced; validation is
-  a page-level split within that single volume, so results do not measure
-  cross-volume generalization. Unannotated (zero-box) pages are filtered out
-  by the dataset, so false positives on blank pages are not currently scored.
+- Full COO covers 109 books, but a local Manga109s release may only contain a
+  subset of the official split books (the 2023-12-07 copy has 87 books: 74
+  train / 7 val / 6 test). The test books are excluded from the training and
+  validation dataloaders; evaluate them explicitly for held-out test numbers.
+- Unannotated (zero-box) pages are filtered out by the dataset, so false
+  positives on blank pages are not currently scored.
 - Metrics evaluate axis-aligned boxes (the bounding box of each polygon), not
   polygon IoU.
 - The LoRA training prototype uses a simplified classification loss and has not
-  been validated for convergence or detection quality.
+  been validated for convergence or detection quality on the scaled dataset.
 - No pretrained weights or model checkpoints are stored in the repository.
 - The dataset is not included, so examples and tests requiring real pages must
-  be run with a locally obtained licensed copy.
+  be run with a locally obtained licensed copy. Manga109 images also carry a
+  research license that restricts redistribution of pages.
 
 ## License
 

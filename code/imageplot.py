@@ -84,6 +84,11 @@ def parse_args(argv=None):
     root = get_project_root()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-root", type=Path, default=root / "data")
+    parser.add_argument(
+        "--book",
+        default="RisingGirl",
+        help="Book/volume name matching annotations/<book>.xml and images/<book>/.",
+    )
     parser.add_argument("--page-index", type=int, default=3)
     parser.add_argument(
         "--output",
@@ -96,15 +101,21 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
-    xml_path = args.data_root / "annotations" / "RisingGirl.xml"
-    img_dir = args.data_root / "images" / "RisingGirl"
+    from data_sources import resolve_dataset_layout
+
+    annotations_dir, images_root = resolve_dataset_layout(args.data_root)
+    xml_path = annotations_dir / f"{args.book}.xml"
+    img_dir = images_root / args.book
 
     pages = parse_annotation(xml_path)
     page_data = next(
         (p for p in pages if p["index"] == args.page_index), None
     )
     if page_data is None:
-        raise SystemExit(f"Page {args.page_index} not found in {xml_path}")
+        raise SystemExit(
+            f"Page {args.page_index} not found in {xml_path}. "
+            "Check --book and --page-index."
+        )
 
     image_path = img_dir / f"{args.page_index:03d}.jpg"
     if not image_path.exists():
